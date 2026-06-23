@@ -35,7 +35,7 @@ BENCHMARK_QUESTIONS = [
 
 def run_evaluation(output_file: str = "results.csv") -> list[dict]:
     genai.configure(api_key=config.GEMINI_API_KEY)
-    model = genai.GenerativeModel("gemini-2.0-flash-lite")
+    model = genai.GenerativeModel("gemini-2.5-flash-lite")
     driver = GraphDatabase.driver(
         config.NEO4J_URI,
         auth=(config.NEO4J_USERNAME, config.NEO4J_PASSWORD),

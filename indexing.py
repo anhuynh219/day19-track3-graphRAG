@@ -76,6 +76,8 @@ def push_to_neo4j(
     }
     with driver.session() as session:
         for triple in triples:
+            if not triple.get("subject") or not triple.get("object") or not triple.get("relation"):
+                continue
             subj = triple["subject"].strip().title()
             obj = triple["object"].strip().title()
             rel = triple["relation"].strip().upper().replace(" ", "_")
@@ -98,11 +100,15 @@ def push_to_neo4j(
 
 def get_embedding(text: str) -> list[float]:
     result = genai.embed_content(
-        model="models/text-embedding-004",
+        model="models/gemini-embedding-001",
         content=text,
         task_type="retrieval_document",
     )
     return result["embedding"]
+
+
+def _make_qdrant() -> QdrantClient:
+    return QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY, timeout=60)
 
 
 def push_to_qdrant(chunk: dict, embedding: list[float], qdrant: QdrantClient) -> None:
@@ -123,7 +129,7 @@ def push_to_qdrant(chunk: dict, embedding: list[float], qdrant: QdrantClient) ->
     )
 
 
-def ensure_qdrant_collection(qdrant: QdrantClient, vector_size: int = 768) -> None:
+def ensure_qdrant_collection(qdrant: QdrantClient, vector_size: int = 3072) -> None:
     existing = [c.name for c in qdrant.get_collections().collections]
     if config.QDRANT_COLLECTION not in existing:
         qdrant.create_collection(
@@ -132,34 +138,99 @@ def ensure_qdrant_collection(qdrant: QdrantClient, vector_size: int = 768) -> No
         )
 
 
-def run_indexing(data_dir: str = "data/extracted/dataset") -> None:
-    genai.configure(api_key=config.GEMINI_API_KEY)
-    model = genai.GenerativeModel("gemini-2.0-flash-lite")
-    driver = GraphDatabase.driver(
+def _make_driver():
+    return GraphDatabase.driver(
         config.NEO4J_URI,
         auth=(config.NEO4J_USERNAME, config.NEO4J_PASSWORD),
+        connection_timeout=20,
+        connection_acquisition_timeout=30,
     )
-    qdrant = QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY)
+
+
+def _checkpoint_path() -> Path:
+    return Path("indexing_checkpoint.txt")
+
+
+def _load_checkpoint() -> set:
+    p = _checkpoint_path()
+    if p.exists():
+        return set(p.read_text().splitlines())
+    return set()
+
+
+def _save_checkpoint(doc_id: str) -> None:
+    with _checkpoint_path().open("a") as f:
+        f.write(doc_id + "\n")
+
+
+def run_indexing(data_dir: str = "data/extracted/dataset") -> None:
+    import sys
+    from neo4j.exceptions import ServiceUnavailable
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    genai.configure(api_key=config.GEMINI_API_KEY)
+    model = genai.GenerativeModel("gemini-2.5-flash-lite")
+
+    qdrant = _make_qdrant()
     ensure_qdrant_collection(qdrant)
 
     docs = load_documents(data_dir)
-    print(f"Loaded {len(docs)} documents")
+    done = _load_checkpoint()
+    remaining = [d for d in docs if d["doc_id"] not in done]
+    print(f"Loaded {len(docs)} docs. Already done: {len(done)}. Remaining: {len(remaining)}.", flush=True)
 
-    for doc_idx, doc in enumerate(docs):
+    for doc_idx, doc in enumerate(remaining):
         chunks = chunk_document(doc)
-        print(f"[{doc_idx + 1}/{len(docs)}] {doc['doc_id']}: {len(chunks)} chunks")
+        print(f"[{doc_idx + 1}/{len(remaining)}] {doc['doc_id']}: {len(chunks)} chunks", flush=True)
 
-        for chunk in chunks:
-            result = extract_triples(chunk["text"], model)
-            push_to_neo4j(
-                result.get("triples", []),
-                result.get("entities", []),
-                chunk["chunk_id"],
-                driver,
-            )
-            embedding = get_embedding(chunk["text"])
-            push_to_qdrant(chunk, embedding, qdrant)
-            time.sleep(1)
+        driver = _make_driver()
+        errors = 0
+        try:
+            for ci, chunk in enumerate(chunks):
+                try:
+                    result = extract_triples(chunk["text"], model)
 
-    driver.close()
-    print("Indexing complete.")
+                    try:
+                        push_to_neo4j(result.get("triples", []), result.get("entities", []), chunk["chunk_id"], driver)
+                    except (ServiceUnavailable, Exception) as e:
+                        if "routing" in str(e).lower() or "unavailable" in str(e).lower() or "connection" in str(e).lower():
+                            print(f"  chunk {ci}: Neo4j reconnecting...", flush=True)
+                            try:
+                                driver.close()
+                            except Exception:
+                                pass
+                            driver = _make_driver()
+                            push_to_neo4j(result.get("triples", []), result.get("entities", []), chunk["chunk_id"], driver)
+                        else:
+                            raise
+
+                    embedding = get_embedding(chunk["text"])
+
+                    try:
+                        push_to_qdrant(chunk, embedding, qdrant)
+                    except Exception as e:
+                        if "timed out" in str(e).lower() or "connect" in str(e).lower():
+                            print(f"  chunk {ci}: Qdrant reconnecting...", flush=True)
+                            qdrant = _make_qdrant()
+                            push_to_qdrant(chunk, embedding, qdrant)
+                        else:
+                            raise
+
+                    time.sleep(1)
+
+                except Exception as e:
+                    errors += 1
+                    print(f"  chunk {ci} SKIPPED: {e}", flush=True)
+                    time.sleep(2)
+                    continue
+
+        finally:
+            try:
+                driver.close()
+            except Exception:
+                pass
+
+        _save_checkpoint(doc["doc_id"])
+        print(f"  -> done ({errors} chunk errors)", flush=True)
+
+    print("Indexing complete.", flush=True)

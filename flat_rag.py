@@ -15,7 +15,7 @@ Be concise. If the context lacks sufficient information, say so explicitly."""
 
 def get_query_embedding(question: str) -> list[float]:
     result = genai.embed_content(
-        model="models/text-embedding-004",
+        model="models/gemini-embedding-001",
         content=question,
         task_type="retrieval_query",
     )
@@ -23,12 +23,12 @@ def get_query_embedding(question: str) -> list[float]:
 
 
 def search_qdrant(embedding: list[float], qdrant: QdrantClient, top_k: int = 5) -> list[str]:
-    hits = qdrant.search(
+    response = qdrant.query_points(
         collection_name=config.QDRANT_COLLECTION,
-        query_vector=embedding,
+        query=embedding,
         limit=top_k,
     )
-    return [hit.payload["text"] for hit in hits]
+    return [point.payload["text"] for point in response.points]
 
 
 def query_flatrag(question: str, model, qdrant: QdrantClient) -> dict:
